@@ -10,7 +10,9 @@ var marketListRequest;
 var marketHighlightPluginId;
 var MARKET_TAB_ORDER;
 var HIDDEN_PLUGINS_STORAGE_KEY;
-var extGuideCache;
+var extGuideCache, __extPanel;
+var EXT_LOOP_RE = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]|::1)(?::\d+)?\//i;
+var EXT_ACT_RE = /^[a-zA-Z0-9_-]{1,48}$/;
 var __lastExtensionsPayload;
 var MARKET_FALLBACK_MODULES;
 var MKT_ICO;
@@ -28,6 +30,7 @@ function ensureMarketVarsInit() {
   if (!Array.isArray(MARKET_TAB_ORDER)) MARKET_TAB_ORDER = ['browse', 'installed', 'source'];
   if (!HIDDEN_PLUGINS_STORAGE_KEY) HIDDEN_PLUGINS_STORAGE_KEY = 'agy-hakimipara-hidden-plugins';
   if (!(extGuideCache instanceof Map)) extGuideCache = new Map();
+  if (!__extPanel) __extPanel = { cache: new Map(), entries: [], bound: false };
   if (__lastExtensionsPayload === undefined) __lastExtensionsPayload = null;
   if (!modPublishState || typeof modPublishState !== 'object') {
     modPublishState = { currentId: '', lastInspected: null, busy: false };
@@ -539,6 +542,10 @@ function renderSetupGuideHtml(ext, state) {
       )).join('')}</div>`
     : '';
 
+  const panelHtml = guide.panelAction
+    ? `<div class="ext-subpanel u-mt-8"><div class="ext-subpanel-head"><strong>${MKT_ICO.puzzle}${esc(guide.panelTitle || ext.name || id)}</strong><button type="button" class="small" data-ext-panel-refresh="${id}">${MKT_ICO.refresh}刷新</button></div><div data-ext-panel-host="${id}" data-ext-panel-action="${esc(guide.panelAction)}" data-ext-panel-height="${Number(guide.panelHeight) || 740}"><div class="meta">加载中…</div></div></div>`
+    : '';
+
   return `<div class="ext-guide-card">
     <div class="ext-subpanel-head">
       <strong>${MKT_ICO.compass}${esc(guide.title || '初始化引导')}</strong>
@@ -546,11 +553,85 @@ function renderSetupGuideHtml(ext, state) {
     </div>
     ${guide.summary ? `<div class="meta">${esc(guide.summary)}</div>` : ''}
     ${guide.notice ? `<div class="ext-guide-notice">${esc(guide.notice)}</div>` : ''}
+    ${panelHtml}
     ${checksHtml ? `<div class="ext-guide-checks">${checksHtml}</div>` : ''}
     ${stepsHtml ? `<div class="ext-guide-steps">${stepsHtml}</div>` : ''}
     ${linksHtml}
     <div class="meta" data-ext-guide-out="${id}" style="white-space:pre-wrap;word-break:break-word"></div>
   </div>`;
+}
+
+async function openExtensionLoopbackUrl(u) {
+  const s = String(u || '').trim();
+  const toast = (m) => typeof showConsoleToast === 'function' && showConsoleToast(m);
+  if (!EXT_LOOP_RE.test(s)) return { ok: false, error: '仅允许本机地址' };
+  try { const r = await api('/api/open-browser', 'POST', { url: s }); if (r?.ok && (!r.url || r.url === s)) { toast('🌐 已打开本地页面'); return { ok: true, url: s }; } } catch {}
+  let ok = false;
+  try { ok = typeof copyTextWithFallback === 'function' ? await copyTextWithFallback(s) : !!(await navigator?.clipboard?.writeText(s), 1); } catch {}
+  try { window.open?.(s, '_blank', 'noopener,noreferrer'); } catch {}
+  return toast(ok ? `🌐 已复制：${s}` : `🌐 请打开：${s}`), { ok, url: s, fallback: true };
+}
+
+function ensureExtensionPanelMessageBridge() {
+  ensureMarketVarsInit();
+  if (__extPanel.bound || typeof window.addEventListener !== 'function') return;
+  __extPanel.bound = true;
+  window.addEventListener('message', (ev) => {
+    const d = ev?.data, t = String(d?.type || ''), PREFIX = 'hakimi-ext-';
+    if (!d || typeof d !== 'object' || !t.startsWith(PREFIX)) return;
+    __extPanel.entries = __extPanel.entries.filter((e) => e?.iframe?.isConnected !== false);
+    const e = __extPanel.entries.find((x) => x?.iframe?.contentWindow && ev.source === x.iframe.contentWindow);
+    if (!e) return;
+    const reply = (m) => { try { e.iframe.contentWindow?.postMessage(m, '*'); } catch {} };
+    if (t === PREFIX + 'resize') {
+      const h = Number(d.height);
+      if (Number.isFinite(h)) e.iframe.style.height = `${Math.max(320, Math.min(1200, Math.round(h)))}px`;
+    } else if (t === PREFIX + 'open-url') {
+      void openExtensionLoopbackUrl(d.url).then((r) => reply({ type: PREFIX + 'open-result', reqId: d.reqId, ok: !!r?.ok, error: r?.error || '' }));
+    } else if (t === PREFIX + 'action') {
+      const a = String(d.action || '').trim();
+      if (!EXT_ACT_RE.test(a)) return reply({ type: PREFIX + 'result', reqId: d.reqId, ok: false, error: '非法动作' });
+      void api('/api/extensions/action', 'POST', { id: e.extId, action: a, payload: d.payload })
+        .then((r) => reply({ type: PREFIX + 'result', reqId: d.reqId, ok: !!r?.ok, result: r?.result, error: r?.error || '' }))
+        .catch((err) => reply({ type: PREFIX + 'result', reqId: d.reqId, ok: false, error: err?.message || String(err) }));
+    }
+  });
+}
+
+async function mountExtensionSandboxedPanel(hostEl, { force = false } = {}) {
+  ensureMarketVarsInit();
+  if (!hostEl) return;
+  const ds = hostEl.dataset || {}, extId = String(ds.extPanelHost || '').trim(), act = String(ds.extPanelAction || '').trim();
+  if (!extId || !EXT_ACT_RE.test(act) || (!force && ds.extPanelMounted === '1' && hostEl.querySelector?.('iframe'))) return;
+  const h = Number.isFinite(Number(ds.extPanelHeight)) ? Math.max(320, Math.min(1200, Math.round(Number(ds.extPanelHeight)))) : 740;
+  const key = `${extId}:${act}`, seq = String((Number(ds.extPanelSeq || 0) || 0) + 1);
+  ds.extPanelSeq = seq;
+  const fail = (m) => { hostEl.innerHTML = `<div class="meta err">${esc(m)}</div>`; };
+  let html = !force ? (__extPanel.cache.get(key) || '') : '';
+  if (!html) {
+    try {
+      const r = await api('/api/extensions/action', 'POST', { id: extId, action: act });
+      if (ds.extPanelSeq !== seq) return;
+      if (!r?.ok) return fail(r?.error || '加载失败');
+      html = typeof r?.result === 'string' ? r.result : (typeof r?.result?.html === 'string' ? r.result.html : '');
+      if (!html || html.length > 524288) return fail(html ? '面板超 512KB' : 'HTML 为空');
+      __extPanel.cache.set(key, html);
+    } catch (err) {
+      return ds.extPanelSeq === seq && fail(err?.message || err);
+    }
+  }
+  const iframe = document.createElement('iframe');
+  iframe.setAttribute('sandbox', 'allow-scripts');
+  iframe.setAttribute('referrerpolicy', 'no-referrer');
+  iframe.setAttribute('title', extId);
+  if (iframe.style) Object.assign(iframe.style, { width: '100%', height: `${h}px`, border: '0', borderRadius: '14px', display: 'block', background: 'transparent' });
+  iframe.srcdoc = html;
+  if (typeof hostEl.replaceChildren === 'function') hostEl.replaceChildren(iframe);
+  else { hostEl.innerHTML = ''; hostEl.appendChild(iframe); }
+  ds.extPanelMounted = '1';
+  __extPanel.entries = __extPanel.entries.filter((e) => e?.iframe && e.iframe.isConnected !== false && e.extId !== extId);
+  __extPanel.entries.push({ extId, iframe });
+  ensureExtensionPanelMessageBridge();
 }
 
 async function fetchExtensionSetupGuide(extId, { force = false } = {}) {
@@ -583,6 +664,16 @@ async function fetchExtensionSetupGuide(extId, { force = false } = {}) {
 
 function bindSetupGuideEvents(rootEl) {
   if (!rootEl) return;
+  const q = (s) => rootEl.querySelectorAll(s);
+  q('[data-ext-panel-host]').forEach((h) => void mountExtensionSandboxedPanel(h));
+  q('[data-ext-panel-refresh]').forEach((b) => b.addEventListener('click', () => {
+    const h = rootEl.querySelector(`[data-ext-panel-host="${cssAttrEsc(b.dataset.extPanelRefresh || '')}"]`);
+    if (h) void mountExtensionSandboxedPanel(h, { force: true });
+  }));
+  q('a.ext-guide-extlink[href],.ext-guide-links a[href]').forEach((a) => {
+    const u = String(a.getAttribute('href') || '').trim();
+    if (EXT_LOOP_RE.test(u)) a.addEventListener('click', (ev) => { ev.preventDefault(); void openExtensionLoopbackUrl(u); });
+  });
   rootEl.querySelectorAll('[data-ext-guide-refresh]').forEach((btn) => btn.addEventListener('click', () => {
     void fetchExtensionSetupGuide(btn.dataset.extGuideRefresh, { force: true });
   }));
